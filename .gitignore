@@ -1,0 +1,19 @@
+# Dependency directories
+node_modules/
+jspm_packages/
+
+# Local Node Runtimes
+.node/
+
+# Build outputs
+dist/
+build/
+out/
+
+# Environment configurations
+.env
+.env*.local
+
+# OS Metadata
+.DS_Store
+Thumbs.db
