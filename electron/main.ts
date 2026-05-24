@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, desktopCapturer, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, globalShortcut, desktopCapturer, screen, session, shell, systemPreferences, dialog } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 
@@ -13,21 +13,26 @@ function createWindows() {
 
   // 1. Create Floating Bubble Window
   bubbleWindow = new BrowserWindow({
-    width: 80,
-    height: 80,
-    x: screenWidth - 100,
-    y: screenHeight - 120,
-    type: 'panel',
+    width: 128,
+    height: 128,
+    x: screenWidth - 148,
+    y: screenHeight - 168,
     frame: false,
     transparent: true,
+    hasShadow: false,
     alwaysOnTop: true,
     resizable: false,
     skipTaskbar: true,
+    show: false, // hidden initially to prevent white background rendering artifacts
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  bubbleWindow.once('ready-to-show', () => {
+    bubbleWindow?.show();
   });
 
   const devUrl = 'http://localhost:5173';
@@ -43,13 +48,14 @@ function createWindows() {
   panelWindow = new BrowserWindow({
     width: 400,
     height: 700,
+    minWidth: 320,
+    minHeight: 450,
     x: screenWidth - 490,
     y: screenHeight - 740,
-    type: 'panel',
     frame: false,
     transparent: true,
     alwaysOnTop: true,
-    resizable: false,
+    resizable: true,
     show: false, // hidden initially
     skipTaskbar: true,
     webPreferences: {
@@ -61,6 +67,7 @@ function createWindows() {
 
   if (isDev) {
     panelWindow.loadURL(`${devUrl}?window=panel`);
+    panelWindow.webContents.openDevTools({ mode: 'detach' });
   } else {
     panelWindow.loadFile(prodPath, { query: { window: 'panel' } });
   }
@@ -93,6 +100,16 @@ function togglePanel() {
 }
 
 app.whenReady().then(() => {
+  // Grant microphone, camera, and display capture permissions to the renderer
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission: string, callback: (approved: boolean) => void) => {
+    const allowed = ['media', 'audio', 'video', 'display-capture', 'screen'];
+    callback(allowed.includes(permission));
+  });
+
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission: string, _origin: string) => {
+    return true;
+  });
+
   createWindows();
 
   // Register Global Keyboard Shortcut (Cmd+Shift+Space to toggle panel)
@@ -159,49 +176,174 @@ ipcMain.on('drag-window', (event, deltaX: number, deltaY: number) => {
 
 // Capture Screen IPC Handler
 ipcMain.handle('capture-screen', async () => {
-  const tempDir = path.join(app.getPath('userData'), 'temp');
-  if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir, { recursive: true });
-  }
-  const tempPath = path.join(tempDir, `screenshot-${Date.now()}.png`);
+  const desktopDir = app.getPath('desktop');
+  const screenshotName = `Nexus_Screenshot_${Date.now()}.png`;
+  const savePath = path.join(desktopDir, screenshotName);
 
+  // 1. Check macOS Screen Recording Permission
   if (process.platform === 'darwin') {
+    const status = systemPreferences.getMediaAccessStatus('screen');
+    console.log(`Screen Recording Permission Status: ${status}`);
+    if (status === 'denied' || status === 'restricted') {
+      const { response } = await dialog.showMessageBox({
+        type: 'warning',
+        title: 'Screen Recording Permission Required',
+        message: 'NexusAI Desktop requires Screen Recording permission to capture active applications and on-screen content.',
+        detail: 'Please enable Screen Recording for NexusAI Desktop in System Settings > Privacy & Security > Screen Recording, then restart the application.',
+        buttons: ['Open System Settings', 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (response === 0) {
+        shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+      }
+      return {
+        base64: null,
+        path: savePath
+      };
+    }
+  }
+
+  let finalBase64: string | null = null;
+  const helperPath = path.join(app.getAppPath(), 'electron/screenshot_helper');
+
+  // 3. Detect the active display where the user's cursor is
+  const cursorPoint = screen.getCursorScreenPoint();
+  const activeDisplay = screen.getDisplayNearestPoint(cursorPoint);
+  const displayIdStr = String(activeDisplay.id);
+
+  if (process.platform === 'darwin' && fs.existsSync(helperPath)) {
     try {
-      console.log('Attempting native macOS screencapture...');
-      const { exec } = require('child_process');
+      console.log(`Attempting native macOS ScreenCaptureKit capture of display ${displayIdStr} via helper...`);
+      const { execFile } = require('child_process');
       const { promisify } = require('util');
-      const execPromise = promisify(exec);
+      const execFilePromise = promisify(execFile);
       
-      await execPromise(`screencapture -x "${tempPath}"`);
-      if (fs.existsSync(tempPath)) {
-        const imgBuffer = fs.readFileSync(tempPath);
-        const base64 = imgBuffer.toString('base64');
-        fs.unlinkSync(tempPath);
-        console.log('Native screen capture successful.');
-        return `data:image/png;base64,${base64}`;
+      try {
+        fs.chmodSync(helperPath, '755');
+      } catch (chmodErr) {
+        // ignore
+      }
+
+      // Pass the display ID to capture the active monitor
+      await execFilePromise(helperPath, [savePath, displayIdStr]);
+      
+      if (fs.existsSync(savePath)) {
+        const imgBuffer = fs.readFileSync(savePath);
+        finalBase64 = `data:image/png;base64,${imgBuffer.toString('base64')}`;
+        console.log('ScreenCaptureKit native screen capture successful.');
       }
     } catch (err) {
-      console.warn('Native macOS screencapture failed, falling back to desktopCapturer:', err);
+      console.warn('ScreenCaptureKit screen capture failed, falling back to desktopCapturer:', err);
     }
   }
 
-  try {
-    console.log('Attempting desktopCapturer screen capture...');
-    const sources = await desktopCapturer.getSources({
-      types: ['screen', 'window'],
-      thumbnailSize: { width: 1280, height: 720 },
-    });
+  // Fallback to desktopCapturer if native screencapture was not used or failed
+  if (!finalBase64) {
+    try {
+      console.log(`Attempting desktopCapturer screen capture for display ${displayIdStr}...`);
+      
+      // Determine appropriate thumbnail width and height matching active display size
+      const { width, height } = activeDisplay.size;
+      
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: width || 1920, height: height || 1080 },
+      });
 
-    if (sources.length === 0) {
-      throw new Error('No screen sources found for capture.');
+      if (sources.length > 0) {
+        // Find screen source matching the active display ID
+        const activeSource = sources.find(src => src.display_id === displayIdStr) || sources[0];
+        const dataUrl = activeSource.thumbnail.toDataURL();
+        finalBase64 = dataUrl;
+
+        // Save buffer copy to desktop
+        const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
+        fs.writeFileSync(savePath, base64Data, 'base64');
+        console.log('desktopCapturer screen capture successful and saved to Desktop.');
+      } else {
+        throw new Error('No screen sources found for capture.');
+      }
+    } catch (error) {
+      console.error('Error during screen capture fallback:', error);
     }
+  }
 
-    const primarySource = sources[0];
-    const imageBase64 = primarySource.thumbnail.toDataURL();
-    console.log('desktopCapturer screen capture successful.');
-    return imageBase64;
+  // Return both the base64 string and file path to the client
+  return {
+    base64: finalBase64,
+    path: savePath
+  };
+});
+
+// Get Screen Sources IPC Handler
+ipcMain.handle('get-screen-sources', async () => {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ['window', 'screen'],
+      thumbnailSize: { width: 400, height: 250 },
+      fetchWindowIcons: true
+    });
+    
+    return sources.map(src => ({
+      id: src.id,
+      name: src.name,
+      thumbnail: src.thumbnail.toDataURL(),
+      appIcon: src.appIcon ? src.appIcon.toDataURL() : null,
+      type: src.id.startsWith('screen') ? 'screen' : 'window'
+    }));
   } catch (error) {
-    console.error('Error during screen capture:', error);
-    return null;
+    console.error('Error fetching screen sources:', error);
+    return [];
   }
 });
+
+// Capture Screen Source IPC Handler
+ipcMain.handle('capture-screen-source', async (event, sourceId: string) => {
+  const desktopDir = app.getPath('desktop');
+  const screenshotName = `Nexus_Screenshot_${Date.now()}.png`;
+  const savePath = path.join(desktopDir, screenshotName);
+
+  let finalBase64: string | null = null;
+
+  try {
+    console.log(`Attempting desktopCapturer source capture for sourceId: ${sourceId}...`);
+    const sources = await desktopCapturer.getSources({
+      types: sourceId.startsWith('screen') ? ['screen'] : ['window'],
+      thumbnailSize: { width: 1920, height: 1080 },
+    });
+
+    const source = sources.find(src => src.id === sourceId);
+    if (source) {
+      const dataUrl = source.thumbnail.toDataURL();
+      finalBase64 = dataUrl;
+
+      // Save buffer copy to desktop
+      const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
+      fs.writeFileSync(savePath, base64Data, 'base64');
+      console.log('desktopCapturer source capture successful and saved to Desktop.');
+    } else {
+      throw new Error(`Source ${sourceId} not found.`);
+    }
+  } catch (error) {
+    console.error('Error during screen capture source:', error);
+  }
+
+  // Return both the base64 string and file path to the client
+  return {
+    base64: finalBase64,
+    path: savePath
+  };
+});
+
+// Open File Path IPC Handler
+ipcMain.on('open-path', (event, filePath: string) => {
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      shell.openPath(filePath);
+    }
+  } catch (err) {
+    console.error('Failed to open path natively:', err);
+  }
+});
+

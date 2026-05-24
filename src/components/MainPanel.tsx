@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Camera, Mic, Send, X, Bot, Trash2, Wifi, WifiOff } from 'lucide-react';
+import { Camera, Mic, Send, X, Bot, Trash2, Wifi, WifiOff, Pause, Play, Square } from 'lucide-react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
 import VoiceWaveform from './VoiceWaveform';
 import AgentTimeline from './AgentTimeline';
+import CaptureSourceModal from './CaptureSourceModal';
 
 const MainPanel: React.FC = () => {
   const {
@@ -11,15 +12,24 @@ const MainPanel: React.FC = () => {
     messages,
     agentSteps,
     isThinking,
+    isGenerating,
+    isSpeechActive,
+    isSpeechPaused,
+    showContinuePrompt,
     sendTextMessage,
     sendAudioMessage,
+    pauseSpeech,
+    resumeSpeech,
+    stopGenerating,
+    speakRemaining,
     clearHistory
   } = useWebSocket();
 
   const { isRecording, startRecording, stopRecording } = useAudioRecorder();
 
   const [inputMessage, setInputMessage] = useState('');
-  const [screenshot, setScreenshot] = useState<string | null>(null);
+  const [screenshot, setScreenshot] = useState<{ base64: string; path: string } | null>(null);
+  const [showCaptureModal, setShowCaptureModal] = useState(false);
   
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -45,8 +55,7 @@ const MainPanel: React.FC = () => {
   // Listen to transcribed voice events from WebSocket hook
   useEffect(() => {
     const handleTranscribed = (e: Event) => {
-      const customEvent = e as CustomEvent<string>;
-      setInputMessage(customEvent.detail);
+      setInputMessage('');
     };
 
     window.addEventListener('voice-transcribed', handleTranscribed);
@@ -58,27 +67,24 @@ const MainPanel: React.FC = () => {
   const handleSend = () => {
     if (!inputMessage.trim() && !screenshot) return;
     
-    sendTextMessage(inputMessage, screenshot);
+    sendTextMessage(inputMessage, screenshot?.base64 || null);
     setInputMessage('');
     setScreenshot(null); // Clear screenshot after sending
   };
 
-  const handleCaptureScreen = async () => {
-    if (window.electronAPI) {
-      const base64 = await window.electronAPI.captureScreen();
-      if (base64) {
-        setScreenshot(base64);
-      }
-    }
+  const handleCaptureScreen = () => {
+    setShowCaptureModal(true);
   };
 
   const handleMicToggle = () => {
     if (isRecording) {
       stopRecording();
     } else {
-      startRecording((text) => {
-        setInputMessage(text);
-        sendTextMessage(text);
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      startRecording((base64Audio) => {
+        sendAudioMessage(base64Audio);
       });
     }
   };
@@ -96,83 +102,15 @@ const MainPanel: React.FC = () => {
     }
   };
 
-  // Simple Markdown & Code block formatter
-  const renderMessageContent = (content: string) => {
-    if (!content) return <span className="animate-pulse">Thinking...</span>;
-
-    // First split by code blocks
-    const parts = content.split(/(```[\s\S]*?```)/g);
-
-    return parts.map((part, index) => {
-      if (part.startsWith('```')) {
-        const lines = part.split('\n');
-        const language = lines[0].replace('```', '').trim() || 'code';
-        const code = lines.slice(1, -1).join('\n');
-        
-        return (
-          <div key={index} className="my-2 select-text no-drag-region">
-            <div className="flex items-center justify-between text-[10px] text-slate-400 bg-slate-900 border-t border-x border-white/5 px-3 py-1.5 rounded-t-md font-mono">
-              <span>{language}</span>
-            </div>
-            <pre className="overflow-x-auto text-xs text-slate-300 bg-slate-950 p-3 rounded-b-md border-b border-x border-white/5 font-mono leading-relaxed">
-              <code>{code}</code>
-            </pre>
-          </div>
-        );
+  // Helper to convert raw <br> tags into React <br /> components
+  const renderBrTags = (text: string) => {
+    if (typeof text !== 'string') return text;
+    const parts = text.split(/(<br\s*\/?>)/gi);
+    return parts.map((part, idx) => {
+      if (part.toLowerCase().match(/^<br\s*\/?>$/)) {
+        return <br key={idx} />;
       }
-
-      // Parse non-code blocks line-by-line to preserve structure
-      const lines = part.split('\n');
-      return (
-        <div key={index} className="space-y-1 mb-2">
-          {lines.map((line, lineIdx) => {
-            let processedLine = line;
-            
-            // Check for Headings
-            if (processedLine.startsWith('### ')) {
-              return (
-                <h3 key={lineIdx} className="text-xs font-bold text-slate-100 mt-2 mb-1">
-                  {renderInlineStyles(processedLine.substring(4))}
-                </h3>
-              );
-            }
-            if (processedLine.startsWith('## ')) {
-              return (
-                <h2 key={lineIdx} className="text-sm font-bold text-slate-100 mt-3 mb-1.5 border-b border-white/5 pb-1">
-                  {renderInlineStyles(processedLine.substring(3))}
-                </h2>
-              );
-            }
-            if (processedLine.startsWith('# ')) {
-              return (
-                <h1 key={lineIdx} className="text-base font-extrabold text-slate-100 mt-4 mb-2">
-                  {renderInlineStyles(processedLine.substring(2))}
-                </h1>
-              );
-            }
-
-            // Check for list items
-            const isBullet = processedLine.trim().startsWith('- ') || processedLine.trim().startsWith('* ');
-            if (isBullet) {
-              const cleanText = processedLine.trim().substring(2);
-              return (
-                <li key={lineIdx} className="ml-4 list-disc text-slate-300 text-xs select-text no-drag-region">
-                  {renderInlineStyles(cleanText)}
-                </li>
-              );
-            }
-
-            // Regular line
-            if (!processedLine.trim()) return <div key={lineIdx} className="h-1.5" />;
-
-            return (
-              <p key={lineIdx} className="whitespace-pre-wrap select-text leading-relaxed no-drag-region text-xs text-slate-200">
-                {renderInlineStyles(processedLine)}
-              </p>
-            );
-          })}
-        </div>
-      );
+      return part;
     });
   };
 
@@ -184,7 +122,7 @@ const MainPanel: React.FC = () => {
     return codeParts.map((part, idx) => {
       if (part.startsWith('`') && part.endsWith('`')) {
         return (
-          <code key={idx} className="px-1.5 py-0.5 rounded bg-slate-900 border border-white/10 text-rose-300 text-[10px] font-mono">
+          <code key={idx} className="px-1.5 py-0.5 rounded bg-white/5 border border-white/5 text-indigo-300 text-[10px] font-mono select-text">
             {part.slice(1, -1)}
           </code>
         );
@@ -195,8 +133,8 @@ const MainPanel: React.FC = () => {
       return boldParts.map((subPart, subIdx) => {
         if (subPart.startsWith('**') && subPart.endsWith('**')) {
           return (
-            <strong key={subIdx} className="font-semibold text-slate-100">
-              {subPart.slice(2, -2)}
+            <strong key={subIdx} className="font-semibold text-slate-100 select-text">
+              {renderBrTags(subPart.slice(2, -2))}
             </strong>
           );
         }
@@ -206,19 +144,205 @@ const MainPanel: React.FC = () => {
         return italicParts.map((emPart, emIdx) => {
           if (emPart.startsWith('*') && emPart.endsWith('*')) {
             return (
-              <em key={emIdx} className="italic text-slate-300">
-                {emPart.slice(1, -1)}
+              <em key={emIdx} className="italic text-slate-300 select-text">
+                {renderBrTags(emPart.slice(1, -1))}
               </em>
             );
           }
-          return emPart;
+          return renderBrTags(emPart);
         });
       });
     });
   };
 
+  // Simple Markdown & Code block formatter with Table and List support
+  const renderMessageContent = (content: string) => {
+    if (!content) return <span className="animate-pulse">Thinking...</span>;
+
+    // First split by code blocks
+    const parts = content.split(/(```[\s\S]*?```)/g);
+
+    return parts.map((part, partIdx) => {
+      if (part.startsWith('```')) {
+        const lines = part.split('\n');
+        const language = lines[0].replace('```', '').trim() || 'code';
+        const code = lines.slice(1, -1).join('\n');
+        
+        return (
+          <div key={partIdx} className="my-2 select-text no-drag-region rounded-xl border border-white/5 overflow-hidden">
+            <div className="flex items-center justify-between text-[9px] uppercase tracking-wider text-slate-400 bg-slate-950/40 border-b border-white/5 px-3 py-1 font-mono">
+              <span>{language}</span>
+            </div>
+            <pre className="overflow-x-auto text-[10.5px] text-slate-300 bg-slate-950/60 p-3 font-mono leading-relaxed">
+              <code>{code}</code>
+            </pre>
+          </div>
+        );
+      }
+
+      // Parse non-code blocks line-by-line with support for tables, lists, and headings
+      const lines = part.split('\n');
+      const elements: React.ReactNode[] = [];
+      let currentTableRows: string[][] = [];
+      let isInsideTable = false;
+
+      const flushTable = (key: string | number) => {
+        if (currentTableRows.length === 0) return;
+
+        // Check if second row is divider
+        const hasDivider = currentTableRows.length > 1 && 
+          currentTableRows[1].every(cell => cell.trim().match(/^:?-+:?$/));
+
+        let headers: string[] = [];
+        let rows: string[][] = [];
+
+        if (hasDivider) {
+          headers = currentTableRows[0];
+          rows = currentTableRows.slice(2);
+        } else {
+          rows = currentTableRows;
+        }
+
+        elements.push(
+          <div key={`table-${partIdx}-${key}`} className="my-2.5 overflow-x-auto rounded-lg border border-white/5 bg-slate-950/20 select-text no-drag-region">
+            <table className="min-w-full divide-y divide-white/5 text-[11px] text-left font-sans">
+              {headers.length > 0 && (
+                <thead className="bg-white/[0.03] text-slate-400 font-medium">
+                  <tr>
+                    {headers.map((h, i) => (
+                      <th key={i} className="px-3 py-1.5 font-semibold text-slate-300 border-r border-white/5 last:border-r-0">
+                        {renderInlineStyles(h.trim())}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+              )}
+              <tbody className="divide-y divide-white/5 text-slate-300">
+                {rows.map((row, rowIndex) => (
+                  <tr key={rowIndex} className="hover:bg-white/[0.02] transition-colors odd:bg-white/[0.01]">
+                    {row.map((cell, cellIndex) => (
+                      <td key={cellIndex} className="px-3 py-1.5 whitespace-normal break-words align-top border-r border-white/5 last:border-r-0">
+                        {renderInlineStyles(cell.trim())}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        currentTableRows = [];
+        isInsideTable = false;
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+
+        // Check for table row
+        if (trimmed.startsWith('|')) {
+          isInsideTable = true;
+          // Split by '|' and slice to remove outer empty cells
+          const cells = line.split('|').slice(1);
+          if (line.endsWith('|')) {
+            cells.pop();
+          }
+          currentTableRows.push(cells);
+          continue;
+        }
+
+        if (isInsideTable) {
+          flushTable(i);
+        }
+
+        // Check for empty line
+        if (!trimmed) {
+          elements.push(<div key={`empty-${partIdx}-${i}`} className="h-1.5" />);
+          continue;
+        }
+
+        // Horizontal Rule
+        if (trimmed === '---' || trimmed === '***' || trimmed === '___') {
+          elements.push(
+            <hr key={`hr-${partIdx}-${i}`} className="my-3 border-white/5" />
+          );
+          continue;
+        }
+
+        // Headings
+        const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)/);
+        if (headingMatch) {
+          const depth = headingMatch[1].length;
+          const text = headingMatch[2];
+          let className = "font-sans font-semibold text-slate-100 ";
+          if (depth === 1) className += "text-sm font-bold mt-5 mb-2";
+          else if (depth === 2) className += "text-[13px] font-semibold mt-4 mb-1.5 border-b border-white/5 pb-0.5";
+          else if (depth === 3) className += "text-xs font-bold mt-3 mb-1";
+          else className += "text-xs font-semibold mt-2.5 mb-1 text-slate-200";
+
+          const Tag = `h${depth}` as keyof JSX.IntrinsicElements;
+          elements.push(
+            <Tag key={`h${depth}-${partIdx}-${i}`} className={className}>
+              {renderInlineStyles(text)}
+            </Tag>
+          );
+          continue;
+        }
+
+        // List item (Bullet)
+        const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('* ');
+        if (isBullet) {
+          const cleanText = trimmed.substring(2);
+          elements.push(
+            <div key={`bullet-${partIdx}-${i}`} className="flex items-start gap-1.5 ml-2.5 my-0.5 font-sans text-xs text-slate-300">
+              <span className="text-slate-500 select-none font-bold mt-0.5">•</span>
+              <span className="flex-1 leading-relaxed select-text no-drag-region">{renderInlineStyles(cleanText)}</span>
+            </div>
+          );
+          continue;
+        }
+
+        // Numbered List
+        const matchNum = trimmed.match(/^(\d+)\.\s(.*)/);
+        if (matchNum) {
+          const num = matchNum[1];
+          const cleanText = matchNum[2];
+          elements.push(
+            <div key={`num-${partIdx}-${i}`} className="flex items-start gap-1.5 ml-2.5 my-0.5 font-sans text-xs text-slate-300">
+              <span className="text-slate-500 select-none font-medium text-[10px] mt-0.5">{num}.</span>
+              <span className="flex-1 leading-relaxed select-text no-drag-region">{renderInlineStyles(cleanText)}</span>
+            </div>
+          );
+          continue;
+        }
+
+        // Regular paragraph line
+        elements.push(
+          <p key={`p-${partIdx}-${i}`} className="whitespace-pre-wrap select-text leading-relaxed no-drag-region text-xs text-slate-300 font-sans my-0.5">
+            {renderInlineStyles(line)}
+          </p>
+        );
+      }
+
+      if (isInsideTable) {
+        flushTable(lines.length);
+      }
+
+      return elements;
+    });
+  };
+
   return (
-    <div className="w-[400px] h-[700px] flex flex-col rounded-2xl border border-white/10 glass-panel overflow-hidden shadow-2xl relative">
+    <div className="w-screen h-screen flex flex-col rounded-2xl border border-white/10 glass-panel overflow-hidden shadow-2xl relative">
+      {showCaptureModal && (
+        <CaptureSourceModal
+          onClose={() => setShowCaptureModal(false)}
+          onCapture={(result) => {
+            setScreenshot(result);
+            setShowCaptureModal(false);
+          }}
+        />
+      )}
       {/* Upper Drag Header */}
       <div className="drag-region h-14 bg-gradient-to-r from-slate-950/80 to-slate-900/80 px-4 flex items-center justify-between border-b border-white/5">
         <div className="flex items-center gap-2">
@@ -301,7 +425,32 @@ const MainPanel: React.FC = () => {
                 {msg.sender === 'user' ? (
                   <p className="whitespace-pre-wrap select-text no-drag-region">{msg.content}</p>
                 ) : (
-                  renderMessageContent(msg.content)
+                  <>
+                    {renderMessageContent(msg.content)}
+                    {msg.id === messages[messages.length - 1]?.id && showContinuePrompt && (
+                      <div className="mt-2.5 pt-2.5 border-t border-white/5 flex flex-col gap-2 animate-fade-in no-drag-region">
+                        <p className="text-[11px] text-slate-450 italic font-medium flex items-center gap-1">
+                          <Bot className="w-3.5 h-3.5 text-accent-purple" />
+                          “Would you like me to continue reading the remaining context?”
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={speakRemaining}
+                            className="px-3 py-1 rounded bg-accent-purple/20 hover:bg-accent-purple/30 text-accent-purple text-xs font-semibold transition-all border border-accent-purple/30 flex items-center gap-1"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            Yes, continue reading
+                          </button>
+                          <button
+                            onClick={stopGenerating}
+                            className="px-3 py-1 rounded bg-white/5 hover:bg-white/10 text-slate-400 text-xs font-medium transition-all border border-white/5"
+                          >
+                            No, thank you
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
               <span className="text-[9px] text-slate-500 mt-1 px-1 self-end">
@@ -332,10 +481,18 @@ const MainPanel: React.FC = () => {
 
         {screenshot && (
           <div className="flex items-center justify-between p-2 rounded-xl bg-white/5 border border-white/10 animate-fade-in">
-            <div className="flex items-center gap-2">
-              <img src={screenshot} alt="Preview" className="w-10 h-10 object-cover rounded-md border border-white/10" />
-              <span className="text-xs text-slate-400">Screenshot attached</span>
-            </div>
+            <button
+              onClick={() => {
+                if (window.electronAPI) {
+                  window.electronAPI.openPath(screenshot.path);
+                }
+              }}
+              className="flex items-center gap-2 hover:bg-white/5 p-1 rounded-lg transition-all text-left"
+              title="Click to open screenshot"
+            >
+              <img src={screenshot.base64} alt="Preview" className="w-10 h-10 object-cover rounded-md border border-white/10 cursor-pointer" />
+              <span className="text-xs text-slate-400 cursor-pointer">Screenshot attached</span>
+            </button>
             <button
               onClick={() => setScreenshot(null)}
               className="p-1 hover:bg-white/10 rounded-full text-slate-400 hover:text-slate-200"
@@ -356,17 +513,37 @@ const MainPanel: React.FC = () => {
           <Camera className="w-4 h-4" />
         </button>
 
-        <button
-          onClick={handleMicToggle}
-          className={`p-2.5 rounded-xl border transition-all ${
-            isRecording
-              ? 'bg-rose-500 hover:bg-rose-600 text-white border-rose-400'
-              : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/5'
-          }`}
-          title="Voice Command (Cmd+Shift+V)"
-        >
-          <Mic className="w-4 h-4" />
-        </button>
+        {isSpeechActive ? (
+          isSpeechPaused ? (
+            <button
+              onClick={resumeSpeech}
+              className="p-2.5 rounded-xl bg-emerald-600/80 hover:bg-emerald-600 text-white transition-all border border-emerald-500/30"
+              title="Resume speech playback"
+            >
+              <Play className="w-4 h-4 fill-current" />
+            </button>
+          ) : (
+            <button
+              onClick={pauseSpeech}
+              className="p-2.5 rounded-xl bg-amber-600/80 hover:bg-amber-600 text-white transition-all border border-amber-500/30"
+              title="Pause speech playback"
+            >
+              <Pause className="w-4 h-4 fill-current" />
+            </button>
+          )
+        ) : (
+          <button
+            onClick={handleMicToggle}
+            className={`p-2.5 rounded-xl border transition-all ${
+              isRecording
+                ? 'bg-rose-500 hover:bg-rose-600 text-white border-rose-400'
+                : 'bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border-white/5'
+            }`}
+            title="Voice Command (Cmd+Shift+V)"
+          >
+            <Mic className="w-4 h-4" />
+          </button>
+        )}
 
         <div className="flex-1 relative flex items-center">
           <input
@@ -378,13 +555,24 @@ const MainPanel: React.FC = () => {
             disabled={isRecording}
             className="w-full bg-slate-900/60 border border-white/5 focus:border-accent-purple/50 focus:ring-1 focus:ring-accent-purple/30 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none transition-all pr-10"
           />
-          <button
-            onClick={handleSend}
-            disabled={!inputMessage.trim() && !screenshot}
-            className="absolute right-1.5 p-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-600 text-white transition-all disabled:opacity-40 disabled:hover:bg-indigo-600/80"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
+          {isThinking || isGenerating || isSpeechActive ? (
+            <button
+              onClick={stopGenerating}
+              className="absolute right-1.5 p-1.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white transition-all shadow-glow-rose/25 animate-pulse"
+              title="Stop response"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          ) : (
+            <button
+              onClick={handleSend}
+              disabled={!inputMessage.trim() && !screenshot}
+              className="absolute right-1.5 p-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-600 text-white transition-all disabled:opacity-40 disabled:hover:bg-indigo-600/80"
+              title="Send message"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>
