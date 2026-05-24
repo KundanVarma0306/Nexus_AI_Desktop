@@ -51,16 +51,19 @@ const FloatingBubble: React.FC = () => {
   };
 
   return (
-    <div className="w-20 h-20 flex items-center justify-center bg-transparent select-none">
+    <div className="w-32 h-32 flex items-center justify-center bg-transparent select-none overflow-visible">
       <button
         onMouseDown={handleMouseDown}
         onClick={handleBubbleClick}
-        className="w-14 h-14 rounded-full flex items-center justify-center glass-bubble cursor-grab active:cursor-grabbing active:scale-95 group relative border border-white/10"
+        className="w-14 h-14 rounded-full flex items-center justify-center glass-bubble cursor-grab active:cursor-grabbing active:scale-95 group relative border border-white/10 gpu-accelerated"
         title="Nexus AI (Cmd+Shift+Space)"
       >
-        {/* Glow Effects */}
-        <div className="absolute inset-0 rounded-full bg-gradient-to-tr from-accent-purple via-accent-indigo to-accent-blue opacity-30 blur-md group-hover:opacity-60 transition-opacity duration-300" />
-        <div className="absolute -inset-0.5 rounded-full bg-gradient-to-tr from-accent-purple to-accent-blue opacity-25 group-hover:animate-pulse" />
+        {/* Radial glow layers with GPU acceleration */}
+        <div className="premium-glow gpu-accelerated" />
+        <div className="premium-glow-outer gpu-accelerated" />
+        
+        {/* Glow pulsing ring overlay */}
+        <div className="absolute -inset-0.5 rounded-full bg-gradient-to-tr from-accent-purple to-accent-blue opacity-25 group-hover:animate-pulse pointer-events-none" />
         
         {/* Icon */}
         <Sparkles className="w-6 h-6 text-indigo-200 group-hover:text-white group-hover:rotate-12 transition-all duration-300 relative z-10" />

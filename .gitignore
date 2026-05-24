@@ -17,3 +17,6 @@ out/
 # OS Metadata
 .DS_Store
 Thumbs.db
+
+# Temp scratch folder
+scratch/
