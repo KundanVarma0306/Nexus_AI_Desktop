@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import { config } from '../config';
 import * as fs from 'fs';
 import * as path from 'path';
+import { getCurrentDateTimePrompt } from '../utils/time';
 
 let openai: OpenAI | null = null;
 
@@ -98,8 +99,8 @@ export async function getChatCompletion(
  * Transcribe WebM audio file via Whisper API (OpenAI fallback only)
  */
 export async function transcribeAudio(base64Audio: string): Promise<string> {
-  if (isMistralActive() && !config.openaiApiKey) {
-    throw new Error('Local audio transcription requires an OpenAI key. Please use frontend Web Speech transcription instead.');
+  if (!config.openaiApiKey && !config.groqApiKey) {
+    throw new Error('Audio transcription requires either a Groq or OpenAI API key. Please check your .env file.');
   }
 
   const tempDir = path.join(__dirname, '../../scratch');
@@ -110,7 +111,21 @@ export async function transcribeAudio(base64Audio: string): Promise<string> {
   const tempFilePath = path.join(tempDir, `voice-${Date.now()}.webm`);
   
   try {
-    const ai = getOpenAI();
+    let ai: OpenAI;
+    let model = 'whisper-1';
+
+    if (config.groqApiKey) {
+      ai = new OpenAI({
+        apiKey: config.groqApiKey,
+        baseURL: 'https://api.groq.com/openai/v1',
+      });
+      model = 'whisper-large-v3';
+    } else {
+      ai = new OpenAI({
+        apiKey: config.openaiApiKey,
+      });
+      model = 'whisper-1';
+    }
     
     // Write audio buffer to file
     const audioBuffer = Buffer.from(base64Audio, 'base64');
@@ -119,12 +134,22 @@ export async function transcribeAudio(base64Audio: string): Promise<string> {
     // Create read stream for Whisper API
     const response = await ai.audio.transcriptions.create({
       file: fs.createReadStream(tempFilePath),
-      model: 'whisper-1',
+      model: model,
+      language: 'en',
     });
     
     return response.text;
-  } catch (error) {
+  } catch (error: any) {
     console.error('Error in transcribeAudio:', error);
+    if (
+      error.code === 'insufficient_quota' || 
+      error.message?.includes('quota') || 
+      error.code === 'ECONNRESET' || 
+      error.message?.includes('ECONNRESET')
+    ) {
+      const provider = config.groqApiKey ? 'Groq' : 'OpenAI';
+      throw new Error(`${provider} API key has exceeded its quota (insufficient_quota). Please check your ${provider} billing/credits.`);
+    }
     throw error;
   } finally {
     // Clean up temporary file
@@ -141,7 +166,12 @@ export async function transcribeAudio(base64Audio: string): Promise<string> {
 /**
  * Analyze a screenshot using LLM Vision capabilities
  */
-export async function analyzeImage(base64Image: string, prompt: string): Promise<string> {
+export async function analyzeImage(
+  base64Image: string,
+  prompt: string,
+  clientTime?: string,
+  clientTimezone?: string
+): Promise<string> {
   try {
     const ai = getOpenAI();
     const model = getModel('vision');
@@ -151,9 +181,15 @@ export async function analyzeImage(base64Image: string, prompt: string): Promise
       ? base64Image 
       : `data:image/png;base64,${base64Image}`;
 
+    const systemPrompt = `You are the Vision Agent for Nexus Desktop AI.
+Keep responses highly concise, direct, and conversational.
+
+${getCurrentDateTimePrompt(clientTime, clientTimezone)}`;
+
     const response = await ai.chat.completions.create({
       model,
       messages: [
+        { role: 'system', content: systemPrompt },
         {
           role: 'user',
           content: [

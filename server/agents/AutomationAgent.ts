@@ -1,10 +1,13 @@
 import { chromium } from 'playwright';
 import { getChatCompletion } from '../services/openai';
+import { getCurrentDateTimePrompt } from '../utils/time';
 
 export class AutomationAgent {
   static async run(
     query: string,
-    onStatus: (msg: string) => void
+    onStatus: (msg: string) => void,
+    clientTime?: string,
+    clientTimezone?: string
   ): Promise<string> {
     onStatus('Analyzing browser automation instructions...');
 
@@ -20,7 +23,9 @@ Respond ONLY with a JSON object in this format:
   "url": "https://...",
   "searchTerm": "...",
   "description": "..."
-}`;
+}
+
+${getCurrentDateTimePrompt(clientTime, clientTimezone)}`;
 
     let instructions = {
       url: 'https://www.google.com',

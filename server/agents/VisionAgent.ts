@@ -4,7 +4,9 @@ export class VisionAgent {
   static async run(
     query: string,
     screenshotBase64: string,
-    onStatus: (msg: string) => void
+    onStatus: (msg: string) => void,
+    clientTime?: string,
+    clientTimezone?: string
   ): Promise<string> {
     onStatus('Processing screenshot metadata...');
     
@@ -14,7 +16,7 @@ export class VisionAgent {
     }
 
     onStatus('Sending screenshot to GPT-4o Vision engine...');
-    const result = await analyzeImage(screenshotBase64, prompt);
+    const result = await analyzeImage(screenshotBase64, prompt, clientTime, clientTimezone);
     
     onStatus('Screenshot analysis complete.');
     return result;

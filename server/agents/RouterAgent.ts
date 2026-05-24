@@ -1,9 +1,10 @@
 import { getChatCompletion } from '../services/openai';
+import { getCurrentDateTimePrompt } from '../utils/time';
 
 export type AgentType = 'vision' | 'coding' | 'automation' | 'research' | 'general';
 
 export class RouterAgent {
-  static async route(query: string, hasScreenshot: boolean): Promise<AgentType> {
+  static async route(query: string, hasScreenshot: boolean, clientTime?: string, clientTimezone?: string): Promise<AgentType> {
     // Force vision agent if a screenshot is provided and query wants an analysis of it
     if (hasScreenshot && (!query || query.toLowerCase().includes('explain') || query.toLowerCase().includes('see') || query.toLowerCase().includes('what') || query.toLowerCase().includes('analyze') || query.toLowerCase().includes('convert') || query.toLowerCase().includes('error'))) {
       return 'vision';
@@ -23,7 +24,9 @@ Respond ONLY with a JSON object in this format:
 {
   "agent": "vision" | "coding" | "automation" | "research" | "general",
   "reason": "short explanation of routing choice"
-}`;
+}
+
+${getCurrentDateTimePrompt(clientTime, clientTimezone)}`;
 
     try {
       const messages = [

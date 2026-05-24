@@ -33,6 +33,7 @@ wss.on('connection', (ws: WebSocket) => {
   
   // Local chat history session
   const chatHistory: ChatMessage[] = [];
+  let isGenerationAborted = false;
 
   // Helper to send messages
   const send = (payload: any) => {
@@ -50,9 +51,17 @@ wss.on('connection', (ws: WebSocket) => {
     try {
       const data = JSON.parse(message);
 
+      if (data.type === 'abort_generation') {
+        console.log('[WebSocket] Received abort_generation request.');
+        isGenerationAborted = true;
+        return;
+      }
+
       if (data.type === 'user_message') {
-        const { text, screenshot } = data;
+        const { text, screenshot, clientTime, clientTimezone } = data;
         const assistantMessageId = Math.random().toString(36).substring(7);
+
+        isGenerationAborted = false;
 
         // Prep user message for history
         chatHistory.push({ role: 'user', content: text });
@@ -60,35 +69,57 @@ wss.on('connection', (ws: WebSocket) => {
         // Start message block on client
         send({ type: 'message_start', messageId: assistantMessageId });
 
-        // Execute orchestrator
-        const responseText = await Orchestrator.handleUserQuery(
-          text,
-          screenshot,
-          chatHistory,
-          {
-            onToken: (token) => {
-              send({ type: 'token', messageId: assistantMessageId, token });
+        try {
+          // Execute orchestrator
+          const responseText = await Orchestrator.handleUserQuery(
+            text,
+            screenshot,
+            chatHistory,
+            {
+              isAborted: () => isGenerationAborted,
+              onToken: (token) => {
+                if (isGenerationAborted) {
+                  throw new Error('GENERATION_ABORTED');
+                }
+                send({ type: 'token', messageId: assistantMessageId, token });
+              },
+              onStatus: (agentName, status, msg) => {
+                if (isGenerationAborted) {
+                  throw new Error('GENERATION_ABORTED');
+                }
+                send({
+                  type: 'agent_status',
+                  stepId: `step-${agentName}`,
+                  agentName,
+                  status,
+                  message: msg,
+                });
+              },
             },
-            onStatus: (agentName, status, msg) => {
-              send({
-                type: 'agent_status',
-                stepId: `step-${agentName}`,
-                agentName,
-                status,
-                message: msg,
-              });
-            },
-          }
-        );
+            clientTime,
+            clientTimezone
+          );
 
-        // Append assistant response to local session history
-        chatHistory.push({ role: 'assistant', content: responseText });
-        
-        // Finalize message block
-        send({ type: 'message_end', messageId: assistantMessageId });
+          // Append assistant response to local session history
+          chatHistory.push({ role: 'assistant', content: responseText });
+        } catch (err: any) {
+          if (err.message === 'GENERATION_ABORTED') {
+            console.log('[Orchestrator] Generation was aborted by the user.');
+            send({ type: 'token', messageId: assistantMessageId, token: ' *[Generation stopped by user]*' });
+          } else {
+            console.error('[Error] Failed to process user message:', err);
+            const errorMsg = `⚠️ Error processing query: ${err.message || 'An unexpected error occurred.'}`;
+            send({ type: 'token', messageId: assistantMessageId, token: errorMsg });
+          }
+        } finally {
+          // Finalize message block
+          send({ type: 'message_end', messageId: assistantMessageId });
+          isGenerationAborted = false;
+        }
 
       } else if (data.type === 'voice_audio') {
-        const { audio } = data;
+        const { audio, clientTime, clientTimezone } = data;
+        console.log(`[WebSocket] Received voice_audio payload. Base64 length: ${audio ? audio.length : 0} chars.`);
         const voiceStepId = 'voice-transcribe';
 
         send({
@@ -99,8 +130,11 @@ wss.on('connection', (ws: WebSocket) => {
           message: 'Decoding speech input via Whisper transcription...',
         });
 
+        let transcribedText = '';
         try {
-          const transcribedText = await transcribeAudio(audio);
+          console.log('[Voice] Transcribing audio buffer via Whisper API...');
+          transcribedText = await transcribeAudio(audio);
+          console.log(`[Voice] Transcription success: "${transcribedText}"`);
           
           send({
             type: 'agent_status',
@@ -115,22 +149,51 @@ wss.on('connection', (ws: WebSocket) => {
             type: 'voice_transcription',
             text: transcribedText,
           });
+        } catch (transcribeErr: any) {
+          console.error('[Voice Error] Transcription failed:', transcribeErr);
+          
+          send({
+            type: 'agent_status',
+            stepId: voiceStepId,
+            agentName: 'voice',
+            status: 'failed',
+            message: `Transcription failed: ${transcribeErr.message}`,
+          });
 
-          // Wait a brief moment and auto-trigger Orchestration as a User Message!
+          // Create an assistant response showing the error message and close it
           const assistantMessageId = Math.random().toString(36).substring(7);
-          chatHistory.push({ role: 'user', content: transcribedText });
-
           send({ type: 'message_start', messageId: assistantMessageId });
+          send({
+            type: 'token',
+            messageId: assistantMessageId,
+            token: `⚠️ Transcription failed: ${transcribeErr.message || 'Check connection / API keys.'}`,
+          });
+          send({ type: 'message_end', messageId: assistantMessageId });
+          return;
+        }
 
+        // Now process the query
+        const assistantMessageId = Math.random().toString(36).substring(7);
+        chatHistory.push({ role: 'user', content: transcribedText });
+        send({ type: 'message_start', messageId: assistantMessageId });
+
+        try {
           const responseText = await Orchestrator.handleUserQuery(
             transcribedText,
             null,
             chatHistory,
             {
+              isAborted: () => isGenerationAborted,
               onToken: (token) => {
+                if (isGenerationAborted) {
+                  throw new Error('GENERATION_ABORTED');
+                }
                 send({ type: 'token', messageId: assistantMessageId, token });
               },
               onStatus: (agentName, status, msg) => {
+                if (isGenerationAborted) {
+                  throw new Error('GENERATION_ABORTED');
+                }
                 send({
                   type: 'agent_status',
                   stepId: `step-${agentName}`,
@@ -139,21 +202,26 @@ wss.on('connection', (ws: WebSocket) => {
                   message: msg,
                 });
               },
-            }
+            },
+            clientTime,
+            clientTimezone
           );
 
           chatHistory.push({ role: 'assistant', content: responseText });
+        } catch (queryErr: any) {
+          if (queryErr.message === 'GENERATION_ABORTED') {
+            console.log('[Orchestrator] Voice generation was aborted by the user.');
+            send({ type: 'token', messageId: assistantMessageId, token: ' *[Generation stopped by user]*' });
+          } else {
+            console.error('[Voice Error] Orchestrator processing failed:', queryErr);
+            send({
+              type: 'token',
+              messageId: assistantMessageId,
+              token: `⚠️ Error processing query: ${queryErr.message || 'An unexpected error occurred.'}`,
+            });
+          }
+        } finally {
           send({ type: 'message_end', messageId: assistantMessageId });
-
-        } catch (transcribeErr) {
-          console.error('Audio transcription error:', transcribeErr);
-          send({
-            type: 'agent_status',
-            stepId: voiceStepId,
-            agentName: 'voice',
-            status: 'failed',
-            message: `Transcription failed: ${(transcribeErr as Error).message}`,
-          });
         }
       }
     } catch (err) {
